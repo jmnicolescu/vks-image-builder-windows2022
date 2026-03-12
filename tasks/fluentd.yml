@@ -1,0 +1,283 @@
+# =============================================================================
+# FILE:    fluentd.yml
+# ROLE:    ansible-windows (vks-image-builder customization)
+# PURPOSE: Install Fluent Package v6.0 (the successor to td-agent) into a
+#          Windows Kubernetes node image, deploy a default Fluentd configuration,
+#          validate the configuration at build time, and ensure the Fluentd
+#          Windows service starts automatically on every node boot.
+#
+# WHAT THIS TASK DOES:
+#   1. Creates all required working directories before the MSI runs
+#   2. Copies the Fluent Package v6 MSI from the build host into the VM
+#   3. Installs Fluent Package v6 silently using msiexec
+#   4. Verifies the CLI wrapper (fluentd.bat) exists after installation
+#   5. Backs up any existing fluentd.conf, then deploys the custom config
+#   6. Validates the configuration with a dry-run — fails the build if invalid
+#   7. Verifies the fluentdwinsvc Windows service was registered by the MSI
+#   8. Configures the service for automatic startup, restarts it, and waits
+#      until it reaches a running state
+#   9. Removes the MSI installer to keep the golden image clean
+#
+# REQUIREMENTS:
+#   The following files must be present on the build host before running:
+#
+#   MSI installer:
+#     $HOME/vks-image-builder/ansible-windows/files/custom/fluent-package-6.0.1-x64.msi
+#     Download: https://fluentd.cdn.cncf.io/lts/6/windows/fluent-package-6.0.1-x64.msi
+#
+#   Fluentd configuration:
+#     $HOME/vks-image-builder/ansible-windows/files/custom/fluentd.conf
+#
+# FLUENT PACKAGE v6 DEFAULT INSTALL PATHS (Windows MSI):
+#   Base directory:   C:\opt\fluent
+#   Configuration:    C:\opt\fluent\etc\fluent\fluentd.conf
+#   CLI wrapper:      C:\opt\fluent\bin\fluentd.bat
+#   Gem tool:         C:\opt\fluent\bin\fluent-gem.bat
+#   Log output:       C:\opt\fluent\log\
+#   Position files:   C:\opt\fluent\pos\
+#   Buffer files:     C:\opt\fluent\buffer\
+#   Windows service:  fluentdwinsvc
+#
+# MSIEXEC FLAGS USED:
+#   /i           = install the package
+#   /qn          = quiet mode with no UI (completely silent)
+#   /norestart   = suppress any reboot request from the installer
+#                  (a reboot during Packer build would break the WinRM
+#                   session and cause the entire build to fail)
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# STEP 1: Create working directories
+# -----------------------------------------------------------------------------
+# All required Fluentd working directories are created explicitly before the
+# MSI runs for two reasons:
+#
+#   1. Guarantee: The MSI may not create all directories in every install
+#      scenario. Creating them here ensures they always exist regardless of
+#      the MSI's internal behaviour.
+#
+#   2. Permissions: Creating directories via Ansible during the build gives
+#      full control over their existence before any service tries to write to
+#      them.
+#
+# Directory purposes:
+#   C:\opt\fluent              — base install root
+#   C:\opt\fluent\buffer       — temporary storage for log records awaiting flush
+#   C:\opt\fluent\pos          — position files that track read offsets per log
+#                                file (never delete these on a running system —
+#                                Fluentd will re-read logs from the beginning)
+#   C:\opt\fluent\log          — Fluentd's own operational log output
+#   C:\opt\fluent\etc\fluent   — configuration file directory
+# -----------------------------------------------------------------------------
+
+- name: Ensure C:\Temp exists (installer staging directory)
+  ansible.windows.win_file:
+    path: C:\Temp
+    state: directory
+
+- name: Ensure Fluent v6 working directories exist
+  ansible.windows.win_file:
+    path: "{{ item }}"
+    state: directory
+  loop:
+    - C:\opt\fluent
+    - C:\opt\fluent\buffer
+    - C:\opt\fluent\pos
+    - C:\opt\fluent\log
+    - C:\opt\fluent\etc\fluent
+
+
+# -----------------------------------------------------------------------------
+# STEP 2: Transfer the Fluent Package MSI into the Windows VM
+# -----------------------------------------------------------------------------
+# win_copy transfers the MSI from the Ansible controller (the image builder
+# Docker container on the build host) into C:\Temp on the Windows VM over
+# the WinRM connection. The 'src' path is relative to the ansible-windows
+# role root inside the container.
+# -----------------------------------------------------------------------------
+
+- name: Copy Fluent Package v6 MSI installer into the image
+  ansible.windows.win_copy:
+    src: files/custom/fluent-package-6.0.1-x64.msi
+    dest: C:\Temp\fluent-package-6.0.1-x64.msi
+
+
+# -----------------------------------------------------------------------------
+# STEP 3: Install Fluent Package v6 silently
+# -----------------------------------------------------------------------------
+# Runs a fully silent, unattended MSI installation.
+#
+# The 'creates' guard points to the Fluentd CLI wrapper (fluentd.bat) as the
+# idempotency signal. If this file already exists, the msiexec command is
+# skipped entirely on re-runs without error.
+#
+# The result is registered so the error message in the next step can include
+# the msiexec return code and stdout/stderr output for easier debugging.
+# -----------------------------------------------------------------------------
+
+- name: Install Fluent Package v6 silently (unattended)
+  ansible.windows.win_shell: |
+    msiexec.exe /i C:\Temp\fluent-package-6.0.1-x64.msi /qn /norestart
+  args:
+    creates: 'C:\opt\fluent\bin\fluentd.bat'
+  register: fluent_pkg_install
+
+
+# -----------------------------------------------------------------------------
+# STEP 4: Verify the CLI wrapper exists after installation
+# -----------------------------------------------------------------------------
+# Check that fluentd.bat was created by the MSI. This file is the primary
+# entry point for all Fluentd operations on Windows (running, validating
+# config, installing plugins via fluent-gem). Its absence means the MSI
+# did not complete successfully.
+# -----------------------------------------------------------------------------
+
+- name: Verify Fluent v6 CLI wrapper exists
+  ansible.windows.win_stat:
+    path: 'C:\opt\fluent\bin\fluentd.bat'
+  register: fluentd_wrapper
+
+- name: Fail build if Fluent v6 did not install correctly
+  ansible.builtin.fail:
+    msg: |
+      Fluent Package v6 installation failed — fluentd.bat not found.
+      msiexec return code: {{ fluent_pkg_install.rc }}
+      stdout: {{ fluent_pkg_install.stdout | default('(empty)') }}
+      stderr: {{ fluent_pkg_install.stderr | default('(empty)') }}
+  when: not fluentd_wrapper.stat.exists
+
+
+# -----------------------------------------------------------------------------
+# STEP 5: Deploy the Fluentd configuration
+# -----------------------------------------------------------------------------
+# Back up any existing configuration file before overwriting it. The backup
+# step uses 'ignore_errors: true' because on a fresh install there is no
+# existing config to back up, and this task would otherwise fail.
+#
+# The custom fluentd.conf is then copied from the build host into the image.
+# This config defines what logs Fluentd collects, how it enriches them, and
+# where it sends them. See files/custom/fluentd.conf for full documentation.
+# -----------------------------------------------------------------------------
+
+- name: Backup existing fluentd.conf (if present)
+  ansible.windows.win_copy:
+    src: C:\opt\fluent\etc\fluent\fluentd.conf
+    dest: C:\opt\fluent\etc\fluent\fluentd.conf.bak
+    remote_src: yes
+  ignore_errors: true
+
+- name: Copy Fluent v6 default fluentd.conf into the image
+  ansible.windows.win_copy:
+    src: files/custom/fluentd.conf
+    dest: C:\opt\fluent\etc\fluent\fluentd.conf
+
+
+# -----------------------------------------------------------------------------
+# STEP 6: Validate the Fluentd configuration (dry-run)
+# -----------------------------------------------------------------------------
+# Run Fluentd with --dry-run to parse and validate the configuration file
+# without starting the service or opening any connections. This step fails
+# the entire Packer build immediately if the configuration contains syntax
+# errors or references unknown plugins.
+#
+# Catching config errors at build time is critical:
+#   - Without this check, a config error would only appear after deploying
+#     a node — potentially after the OVA has been published and distributed.
+#   - The --dry-run output is included in the Ansible log, making it easy
+#     to identify exactly which line of fluentd.conf caused the failure.
+#
+# The cmd.exe /c wrapper is required on Windows to correctly handle the
+# double-quoted path inside the fluentd.bat call.
+# -----------------------------------------------------------------------------
+
+- name: Validate Fluentd configuration (v6 dry-run)
+  ansible.windows.win_shell: |
+    cmd.exe /c ""C:\opt\fluent\bin\fluentd.bat" -c "C:\opt\fluent\etc\fluent\fluentd.conf" --dry-run"
+  register: fluentd_validate
+  failed_when: fluentd_validate.rc != 0
+
+
+# -----------------------------------------------------------------------------
+# STEP 7: Verify the Windows service was registered by the MSI
+# -----------------------------------------------------------------------------
+# The Fluent Package v6 MSI automatically registers a Windows service named
+# 'fluentdwinsvc'. This task confirms the service entry exists in the Service
+# Control Manager before attempting to configure it.
+#
+# A missing service after a successful MSI install can indicate a corrupt MSI,
+# a permission issue during registration, or an incompatible Windows version.
+# Failing early here produces a clearer error message than a failure later
+# when trying to start a non-existent service.
+# -----------------------------------------------------------------------------
+
+- name: Ensure Fluentd Windows service exists (fluentdwinsvc)
+  ansible.windows.win_service:
+    name: fluentdwinsvc
+  register: fluent_service
+
+- name: Fail if Fluentd v6 service is missing
+  ansible.builtin.fail:
+    msg: "Fluentd Windows service (fluentdwinsvc) not found — MSI registration may have failed."
+  when: fluent_service.exists is not defined or not fluent_service.exists
+
+
+# -----------------------------------------------------------------------------
+# STEP 8: Configure and start the Fluentd Windows service
+# -----------------------------------------------------------------------------
+# Set the service to start automatically so Fluentd starts on every node boot
+# without manual intervention or a startup script.
+#
+# The service is restarted (not just started) to ensure the configuration file
+# deployed in step 5 is picked up even if Fluentd was already running from a
+# previous build pass.
+#
+# The polling loop waits up to 30 seconds (6 retries × 5 second delay) for the
+# service to reach the 'running' state. This accounts for the Fluentd startup
+# time on Windows, which includes Ruby runtime initialisation. Failing the
+# build if the service does not reach 'running' prevents a broken image from
+# being published.
+# -----------------------------------------------------------------------------
+
+- name: Set Fluentd service to start automatically
+  ansible.windows.win_service:
+    name: fluentdwinsvc
+    start_mode: auto
+
+- name: Restart Fluentd v6 service to apply config
+  ansible.windows.win_service:
+    name: fluentdwinsvc
+    state: restarted
+
+- name: Wait until Fluentd v6 service is running
+  ansible.windows.win_service:
+    name: fluentdwinsvc
+  register: fluent_service_state
+  retries: 6
+  delay: 5
+  until: fluent_service_state.state == "running"
+
+- name: Fail build if Fluentd service is not running
+  ansible.builtin.fail:
+    msg: "Fluentd v6 service did not reach running state within 30 seconds."
+  when: fluent_service_state.state != "running"
+
+
+# -----------------------------------------------------------------------------
+# STEP 9: Remove the MSI installer from the golden image
+# -----------------------------------------------------------------------------
+# Delete the installer from C:\Temp so it is not included in the final OVA.
+# The MSI is only needed during the build phase and serves no purpose at
+# runtime. Removing it reduces the image size and eliminates unnecessary
+# artefacts from security scanning.
+# -----------------------------------------------------------------------------
+
+- name: Remove Fluent Package MSI installer (cleanup)
+  ansible.windows.win_file:
+    path: C:\Temp\fluent-package-6.0.1-x64.msi
+    state: absent
+
+
+# =============================================================================
+# END: fluentd.yml
+# =============================================================================

@@ -1,0 +1,225 @@
+# =============================================================================
+# FILE:    ssh-server.yml
+# ROLE:    ansible-windows (vks-image-builder customization)
+# PURPOSE: Install the Microsoft OpenSSH Server feature into a Windows
+#          Kubernetes node image, configure it to allow password-based
+#          authentication, and ensure the sshd service starts automatically
+#          on every node boot.
+#
+# WHAT THIS TASK DOES:
+#   1. Installs the OpenSSH Server Windows Capability if not already present
+#   2. Validates that sshd_config was created by the installation
+#   3. Configures sshd_config:
+#        - Forces PasswordAuthentication yes
+#        - Enables PubkeyAuthentication yes (optional, for key-based login)
+#        - Disables PermitEmptyPasswords
+#        - Restricts login to the Administrator account (AllowUsers)
+#   4. Opens inbound TCP/22 in the Windows Firewall
+#   5. Sets the sshd service to start automatically on boot
+#   6. Restarts sshd and waits until it reaches a running state
+#
+# USE CASE:
+#   Enabling SSH on Windows Kubernetes nodes gives operators direct shell
+#   access to troubleshoot node-level issues — useful when kubectl exec is
+#   not available or when debugging container runtime or networking problems
+#   that require direct OS-level access.
+#
+# SECURITY NOTE:
+#   Password authentication is enabled here for operational convenience.
+#   For production environments, consider switching to key-based
+#   authentication only (set PasswordAuthentication no and distribute
+#   authorized_keys via a separate provisioning step or GitOps process).
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# STEP 1: Install the OpenSSH Server Windows Capability
+# -----------------------------------------------------------------------------
+# Add-WindowsCapability installs OpenSSH Server from the Windows Update or
+# local cache. The capability name 'OpenSSH.Server~~~~0.0.1.0' uses Windows'
+# four-tilde naming convention for optional feature packages.
+#
+# The 'creates' guard points to sshd.exe — if it already exists, the
+# PowerShell command is skipped entirely, making this step idempotent.
+#
+# Note: This requires internet access or a local WSUS/DISM source to download
+# the capability package if it is not already present on the Windows image.
+# -----------------------------------------------------------------------------
+
+- name: Install OpenSSH Server capability (if not already installed)
+  ansible.windows.win_shell: |
+    powershell -NoProfile -Command "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0"
+  args:
+    creates: C:\Windows\System32\OpenSSH\sshd.exe
+
+
+# -----------------------------------------------------------------------------
+# STEP 2: Validate sshd_config exists before modifying it
+# -----------------------------------------------------------------------------
+# The OpenSSH capability install creates the default sshd_config at
+# C:\ProgramData\ssh\sshd_config. All subsequent configuration steps
+# depend on this file existing.
+#
+# Checking for it explicitly here produces a clear error message if the
+# installation did not complete as expected, rather than cryptic failures
+# in later PowerShell steps that try to read a missing file.
+# -----------------------------------------------------------------------------
+
+- name: Ensure sshd_config exists
+  ansible.windows.win_stat:
+    path: C:\ProgramData\ssh\sshd_config
+  register: sshd_cfg
+
+- name: Fail build if sshd_config is missing
+  ansible.builtin.fail:
+    msg: "C:\\ProgramData\\ssh\\sshd_config not found — OpenSSH Server installation may have failed."
+  when: not sshd_cfg.stat.exists
+
+
+# -----------------------------------------------------------------------------
+# STEP 3: Configure authentication settings in sshd_config
+# -----------------------------------------------------------------------------
+# Each sshd_config directive is patched using a PowerShell inline script that:
+#   1. Reads the entire file as an array of lines ($c = Get-Content $p)
+#   2. Checks whether the directive already exists (using a regex match)
+#   3. If found:  replaces the existing line using -replace
+#   4. If absent: appends the directive to the end of the file
+#   5. Writes the modified content back with ASCII encoding
+#      (ASCII encoding avoids BOM and UTF-16 issues that can break sshd)
+#
+# This approach is safe to run multiple times — the result is always the
+# correct directive value regardless of the previous state of the file.
+# -----------------------------------------------------------------------------
+
+# Force password authentication — required for password-based SSH logins.
+# The default on Windows OpenSSH may be 'no' or commented out.
+- name: Force PasswordAuthentication yes in sshd_config
+  ansible.windows.win_shell: |
+    powershell -NoProfile -Command "
+      $p='C:\ProgramData\ssh\sshd_config';
+      $c=Get-Content $p;
+      if ($c -match '^\s*PasswordAuthentication\s+') {
+        $c = $c -replace '^\s*PasswordAuthentication\s+.*','PasswordAuthentication yes'
+      } else {
+        $c += 'PasswordAuthentication yes'
+      }
+      Set-Content -Path $p -Value $c -Encoding ascii
+    "
+
+# Enable public key authentication so that SSH keys can also be used.
+# This coexists with password auth — clients can use either method.
+- name: Ensure PubkeyAuthentication yes in sshd_config
+  ansible.windows.win_shell: |
+    powershell -NoProfile -Command "
+      $p='C:\ProgramData\ssh\sshd_config';
+      $c=Get-Content $p;
+      if ($c -match '^\s*PubkeyAuthentication\s+') {
+        $c = $c -replace '^\s*PubkeyAuthentication\s+.*','PubkeyAuthentication yes'
+      } else {
+        $c += 'PubkeyAuthentication yes'
+      }
+      Set-Content -Path $p -Value $c -Encoding ascii
+    "
+
+# Explicitly deny empty passwords as a baseline security hardening measure.
+- name: Ensure PermitEmptyPasswords no in sshd_config
+  ansible.windows.win_shell: |
+    powershell -NoProfile -Command "
+      $p='C:\ProgramData\ssh\sshd_config';
+      $c=Get-Content $p;
+      if ($c -match '^\s*PermitEmptyPasswords\s+') {
+        $c = $c -replace '^\s*PermitEmptyPasswords\s+.*','PermitEmptyPasswords no'
+      } else {
+        $c += 'PermitEmptyPasswords no'
+      }
+      Set-Content -Path $p -Value $c -Encoding ascii
+    "
+
+# Restrict SSH login to the Administrator account.
+# AllowUsers is an explicit allowlist — any account not listed is denied,
+# even if it has a valid password. This reduces the SSH attack surface.
+#
+# The script removes any existing AllowUsers lines before adding the new one
+# to prevent duplicates (which would cause sshd to fail to parse the config).
+# To allow additional users, extend the AllowUsers value:
+#   $c += 'AllowUsers Administrator serviceaccount'
+- name: Ensure Administrator account is allowed for SSH login
+  ansible.windows.win_shell: |
+    powershell -NoProfile -Command "
+      $p='C:\ProgramData\ssh\sshd_config';
+      $c=Get-Content $p;
+
+      # Remove any existing AllowUsers lines to avoid duplicates
+      $c = $c | Where-Object { $_ -notmatch '^\s*AllowUsers\s+' }
+
+      # Add AllowUsers Administrator
+      $c += 'AllowUsers Administrator'
+
+      Set-Content -Path $p -Value $c -Encoding ascii
+    "
+
+
+# -----------------------------------------------------------------------------
+# STEP 4: Open inbound TCP/22 in the Windows Firewall
+# -----------------------------------------------------------------------------
+# The Windows Firewall blocks all inbound connections by default. This task
+# adds an inbound allow rule for TCP/22 only if one does not already exist,
+# preventing duplicate firewall rules on re-runs.
+#
+# The rule uses the same display name as the rule created automatically by
+# newer versions of Windows OpenSSH, so it will merge cleanly with any
+# system-managed rules created during OS setup.
+# -----------------------------------------------------------------------------
+
+- name: Allow SSH inbound on TCP/22 (Windows Firewall)
+  ansible.windows.win_shell: |
+    powershell -NoProfile -Command "
+      if (-not (Get-NetFirewallRule -DisplayName 'OpenSSH SSH Server (sshd)' -ErrorAction SilentlyContinue)) {
+        New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' `
+          -DisplayName 'OpenSSH SSH Server (sshd)' `
+          -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow
+      }
+    "
+
+
+# -----------------------------------------------------------------------------
+# STEP 5: Configure and start the sshd service
+# -----------------------------------------------------------------------------
+# Set the sshd service to start automatically so SSH access is available on
+# every node boot without manual intervention.
+#
+# The service is restarted after the sshd_config changes to ensure the new
+# settings are applied immediately.
+#
+# The polling loop waits up to 30 seconds (6 retries × 5 second delay) for
+# the service to reach the 'running' state. Failing the build if sshd is not
+# running ensures the image is validated before it is published.
+# -----------------------------------------------------------------------------
+
+- name: Set sshd service to start automatically
+  ansible.windows.win_service:
+    name: sshd
+    start_mode: auto
+
+- name: Restart sshd service to apply config changes
+  ansible.windows.win_service:
+    name: sshd
+    state: restarted
+
+- name: Wait until sshd service is running
+  ansible.windows.win_service:
+    name: sshd
+  register: sshd_state
+  retries: 6
+  delay: 5
+  until: sshd_state.state == "running"
+
+- name: Fail build if sshd is not running
+  ansible.builtin.fail:
+    msg: "sshd service did not reach running state within 30 seconds after configuration."
+  when: sshd_state.state != "running"
+
+
+# =============================================================================
+# END: ssh-server.yml
+# =============================================================================

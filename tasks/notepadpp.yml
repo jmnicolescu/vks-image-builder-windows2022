@@ -1,0 +1,141 @@
+# =============================================================================
+# FILE:    notepadpp.yml
+# ROLE:    ansible-windows (vks-image-builder customization)
+# PURPOSE: Install Notepad++ into a Windows Kubernetes node image during the
+#          Packer build phase using a fully silent, unattended MSI installation.
+#
+# WHAT THIS TASK DOES:
+#   1. Creates a safe staging directory (C:\Temp) for installer files
+#   2. Copies the Notepad++ MSI from the build host into the Windows VM
+#   3. Runs a silent, unattended MSI install via msiexec
+#   4. Verifies the installation succeeded by checking for the binary
+#   5. Fails the entire Packer build immediately if verification fails
+#   6. Removes the MSI installer to keep the golden image size minimal
+#
+# REQUIREMENTS:
+#   Place the Notepad++ x64 MSI on the build host at:
+#     $HOME/vks-image-builder/ansible-windows/files/custom/npp.8.9.1.Installer.x64.msi
+#
+#   Download from:
+#     https://github.com/notepad-plus-plus/notepad-plus-plus/releases/download/v8.9.1/npp.8.9.1.Installer.x64.msi
+#
+# MSIEXEC FLAGS USED:
+#   /i           = install the package
+#   /qn          = quiet mode with no UI (completely silent)
+#   /norestart   = suppress any reboot request from the installer
+#                  (critical during Packer builds — a reboot would break the
+#                   WinRM session and cause the build to fail)
+#
+# IDEMPOTENCY:
+#   The 'creates' argument on the win_shell task makes this step idempotent.
+#   If notepad++.exe already exists at the expected path, msiexec is skipped
+#   entirely on re-runs without any error.
+#
+# VERIFICATION PATTERN:
+#   After install, win_stat checks the binary path independently of the
+#   msiexec exit code. MSI installers can return exit code 0 (success) even
+#   when they silently fail to copy files. The explicit stat + fail combination
+#   catches these silent failures before the image is finalised.
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# STEP 1: Create installer staging directory
+# -----------------------------------------------------------------------------
+# C:\Temp is used as a staging area for all installer files during the build.
+# Using a dedicated temp directory (rather than the Windows %TEMP% path) keeps
+# installer paths predictable and consistent across all customisation tasks.
+# The 'state: directory' parameter creates the directory if it does not exist
+# and is a no-op if it already does — making this task fully idempotent.
+# -----------------------------------------------------------------------------
+
+- name: Ensure C:\Temp exists (installer staging directory)
+  ansible.windows.win_file:
+    path: C:\Temp
+    state: directory
+
+
+# -----------------------------------------------------------------------------
+# STEP 2: Transfer the Notepad++ MSI into the Windows VM
+# -----------------------------------------------------------------------------
+# win_copy transfers the MSI file from the Ansible controller (the build host
+# running inside the image builder Docker container) into the Windows VM over
+# the WinRM connection. The 'src' path is relative to the ansible-windows role
+# root — i.e., relative to the ansible-windows/ directory inside the container.
+# -----------------------------------------------------------------------------
+
+- name: Copy Notepad++ MSI into the Windows image
+  ansible.windows.win_copy:
+    src: files/custom/npp.8.9.1.Installer.x64.msi
+    dest: C:\Temp\npp.8.9.1.Installer.x64.msi
+
+
+# -----------------------------------------------------------------------------
+# STEP 3: Install Notepad++ silently
+# -----------------------------------------------------------------------------
+# Runs a fully silent, unattended MSI installation.
+#
+# The 'creates' guard makes this step idempotent: Ansible checks whether the
+# target binary already exists before invoking msiexec. If notepad++.exe is
+# already present (e.g. on an image rebuild), the shell command is skipped
+# without error.
+#
+# The result is registered so it is available to the failure message below
+# if verification fails in the next step.
+# -----------------------------------------------------------------------------
+
+- name: Install Notepad++ silently using MSI unattended mode
+  ansible.windows.win_shell: |
+    msiexec.exe /i C:\Temp\npp.8.9.1.Installer.x64.msi /qn /norestart
+  args:
+    creates: 'C:\Program Files\Notepad++\notepad++.exe'
+  register: npp_install
+
+
+# -----------------------------------------------------------------------------
+# STEP 4: Verify the installation succeeded
+# -----------------------------------------------------------------------------
+# win_stat checks whether the Notepad++ binary exists at the expected install
+# path. This verification is intentionally independent of the msiexec exit
+# code: some MSI packages return exit code 0 even when files are not written
+# correctly. Checking for the binary directly is the most reliable signal that
+# the installation actually completed as expected.
+# -----------------------------------------------------------------------------
+
+- name: Verify Notepad++ installation succeeded
+  ansible.windows.win_stat:
+    path: 'C:\Program Files\Notepad++\notepad++.exe'
+  register: npp_check
+
+
+# -----------------------------------------------------------------------------
+# STEP 5: Fail the build immediately if Notepad++ is missing
+# -----------------------------------------------------------------------------
+# If the binary is not present after installation, fail fast with a clear error
+# message. Catching this during the build is far better than discovering a
+# broken image after deploying a cluster node.
+# -----------------------------------------------------------------------------
+
+- name: Fail build if Notepad++ is not installed correctly
+  ansible.builtin.fail:
+    msg: "Notepad++ installation failed — notepad++.exe not found at expected path."
+  when: not npp_check.stat.exists
+
+
+# -----------------------------------------------------------------------------
+# STEP 6: Remove the MSI installer from the golden image
+# -----------------------------------------------------------------------------
+# Delete the installer from the staging directory so it is not baked into the
+# final OVA. Keeping installer files in the image increases its size and may
+# create unnecessary audit findings on security scans.
+# -----------------------------------------------------------------------------
+
+- name: Remove Notepad++ MSI installer after installation
+  ansible.windows.win_file:
+    path: C:\Temp\npp.8.9.1.Installer.x64.msi
+    state: absent
+
+
+# =============================================================================
+# END: notepadpp.yml
+# =============================================================================
